@@ -1,0 +1,778 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Chess } from 'chess.js';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import {
+  Camera,
+  FlipVertical2,
+  Volume2,
+  VolumeX,
+  Check,
+} from 'lucide-react';
+import { ChessScene, type ChessSceneHandle } from './components/ChessScene';
+import { PromotionModal } from './components/PromotionModal';
+import { GameOverModal } from './components/GameOverModal';
+import { OnlineModal } from './components/OnlineModal';
+import { SidePanel } from './components/SidePanel';
+import {
+  computeCapturedPieces,
+  extractPieces,
+  findKingSquare,
+  formatClock,
+} from './lib/chessHelpers';
+import { soundEngine } from './lib/sound';
+import {
+  generateRoomCode,
+  getRoomCodeFromUrl,
+  getSupabaseClient,
+  isSupabaseConfigured,
+  setRoomCodeInUrl,
+} from './lib/supabase';
+import type {
+  ConnectionStatus,
+  GameMode,
+  GameOverState,
+  LastMove,
+  OnlineMovePayload,
+  PendingPromotion,
+  PieceColor,
+  PresencePayload,
+  PromotionPiece,
+  TimeControl,
+} from './types/chess';
+
+export default function App() {
+  const chessRef = useRef<Chess>(new Chess());
+  const sceneRef = useRef<ChessSceneHandle>(null);
+  const channelRef = useRef<RealtimeChannel | null>(null);
+
+  const [fen, setFen] = useState<string>(() => chessRef.current.fen());
+  const [moveSans, setMoveSans] = useState<string[]>([]);
+  const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
+  const [lastMove, setLastMove] = useState<LastMove | null>(null);
+  const [pendingPromotion, setPendingPromotion] = useState<PendingPromotion | null>(null);
+  const [gameOver, setGameOver] = useState<GameOverState | null>(null);
+  const [showGameOverModal, setShowGameOverModal] = useState(false);
+
+  const [timeControl, setTimeControl] = useState<TimeControl>(600);
+  const [whiteTime, setWhiteTime] = useState<number>(600);
+  const [blackTime, setBlackTime] = useState<number>(600);
+
+  const [muted, setMuted] = useState(false);
+  const [panelOpen, setPanelOpen] = useState<boolean>(false);
+  const [onlineModalOpen, setOnlineModalOpen] = useState(false);
+  const [copiedBanner, setCopiedBanner] = useState(false);
+
+  const [gameMode, setGameMode] = useState<GameMode>('local');
+  const [roomCode, setRoomCode] = useState<string | null>(null);
+  const [playerColor, setPlayerColor] = useState<PieceColor>('w');
+  const [boardOrientation, setBoardOrientation] = useState<PieceColor>('w');
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('idle');
+  const [rematchPending, setRematchPending] = useState(false);
+  const [opponentRequestedRematch, setOpponentRequestedRematch] = useState(false);
+
+  const turn: PieceColor = useMemo(() => chessRef.current.turn() as PieceColor, [fen]);
+  const pieces = useMemo(() => extractPieces(chessRef.current), [fen]);
+  const captured = useMemo(() => computeCapturedPieces(chessRef.current), [fen]);
+  const inCheck = useMemo(() => chessRef.current.inCheck(), [fen]);
+  const checkKingSquare = useMemo(
+    () => (inCheck ? findKingSquare(chessRef.current, turn) : null),
+    [inCheck, turn, fen]
+  );
+
+  const legalMoveObjects = useMemo(() => {
+    if (!selectedSquare) return [];
+    return chessRef.current.moves({ square: selectedSquare as never, verbose: true });
+  }, [selectedSquare, fen]);
+
+  const legalMoves = useMemo(() => legalMoveObjects.map((m) => m.to), [legalMoveObjects]);
+  const captureSquares = useMemo(() => {
+    const s = new Set<string>();
+    for (const m of legalMoveObjects) {
+      if (m.captured || m.flags.includes('e')) s.add(m.to);
+    }
+    return s;
+  }, [legalMoveObjects]);
+
+  const timeRef = useRef({ whiteTime, blackTime });
+  timeRef.current = { whiteTime, blackTime };
+  const playerColorRef = useRef(playerColor);
+  playerColorRef.current = playerColor;
+  const gameOverRef = useRef(gameOver);
+  gameOverRef.current = gameOver;
+  const gameModeRef = useRef(gameMode);
+  gameModeRef.current = gameMode;
+  const timeControlRef = useRef(timeControl);
+  timeControlRef.current = timeControl;
+
+  const evaluateGameOver = useCallback((chess: Chess): GameOverState | null => {
+    if (chess.isCheckmate()) {
+      const winner: PieceColor = chess.turn() === 'w' ? 'b' : 'w';
+      return {
+        reason: 'checkmate',
+        winner,
+        detail: `${winner === 'w' ? 'White' : 'Black'} delivered checkmate.`,
+      };
+    }
+    if (chess.isStalemate()) {
+      return {
+        reason: 'stalemate',
+        winner: null,
+        detail: 'No legal moves remain. Drawn by stalemate.',
+      };
+    }
+    if (chess.isThreefoldRepetition()) {
+      return {
+        reason: 'draw',
+        winner: null,
+        detail: 'Drawn by threefold repetition.',
+      };
+    }
+    if (chess.isInsufficientMaterial()) {
+      return {
+        reason: 'draw',
+        winner: null,
+        detail: 'Drawn by insufficient material.',
+      };
+    }
+    if (chess.isDraw()) {
+      return {
+        reason: 'draw',
+        winner: null,
+        detail: 'Drawn by the fifty-move rule.',
+      };
+    }
+    return null;
+  }, []);
+
+  const resetBoardLocal = useCallback((newTimeControl?: TimeControl) => {
+    const tc = newTimeControl ?? timeControlRef.current;
+    chessRef.current.reset();
+    setFen(chessRef.current.fen());
+    setMoveSans([]);
+    setSelectedSquare(null);
+    setLastMove(null);
+    setPendingPromotion(null);
+    setGameOver(null);
+    setShowGameOverModal(false);
+    setRematchPending(false);
+    setOpponentRequestedRematch(false);
+    if (newTimeControl !== undefined) setTimeControl(newTimeControl);
+    setWhiteTime(tc);
+    setBlackTime(tc);
+  }, []);
+
+  const playMoveAudio = useCallback(
+    (opts: { capture?: boolean; castle?: boolean; inCheck: boolean; gameOver: boolean }) => {
+      if (opts.castle) soundEngine.playCastle();
+      else if (opts.capture) soundEngine.playCapture();
+      else soundEngine.playMove();
+
+      if (opts.gameOver) {
+        setTimeout(() => soundEngine.playGameOver(), 180);
+      } else if (opts.inCheck) {
+        setTimeout(() => soundEngine.playCheck(), 110);
+      }
+    },
+    []
+  );
+
+  const teardownChannel = useCallback(() => {
+    if (channelRef.current) {
+      const client = getSupabaseClient();
+      if (client) {
+        client.removeChannel(channelRef.current);
+      } else {
+        channelRef.current.unsubscribe();
+      }
+      channelRef.current = null;
+    }
+  }, []);
+
+  const connectToRoom = useCallback(
+    (code: string, role: 'host' | 'guest') => {
+      teardownChannel();
+      const myColor: PieceColor = role === 'host' ? 'w' : 'b';
+      setGameMode('online');
+      setRoomCode(code);
+      setPlayerColor(myColor);
+      setBoardOrientation(myColor);
+      setRoomCodeInUrl(code);
+      resetBoardLocal();
+
+      if (!isSupabaseConfigured) {
+        setConnectionStatus('unconfigured');
+        return;
+      }
+
+      const supabase = getSupabaseClient();
+      if (!supabase) {
+        setConnectionStatus('unconfigured');
+        return;
+      }
+
+      setConnectionStatus('connecting');
+
+      const channel = supabase.channel(`chess-room-${code}`, {
+        config: {
+          broadcast: { self: false },
+          presence: { key: role },
+        },
+      });
+
+      channel
+        .on('presence', { event: 'sync' }, () => {
+          const state = channel.presenceState<PresencePayload>();
+          const hasHost = Boolean(state.host?.length);
+          const hasGuest = Boolean(state.guest?.length);
+          setConnectionStatus(hasHost && hasGuest ? 'connected' : 'waiting');
+        })
+        .on('presence', { event: 'leave' }, ({ key }) => {
+          if ((role === 'host' && key === 'guest') || (role === 'guest' && key === 'host')) {
+            setConnectionStatus('opponent_left');
+          }
+        })
+        .on('broadcast', { event: 'move' }, ({ payload }) => {
+          const data = payload as OnlineMovePayload;
+          if (!data || !data.from || !data.to) return;
+
+          const chess = chessRef.current;
+          let appliedSan = data.san;
+          let capture = data.capture;
+          let castle = data.castle;
+
+          try {
+            const res = chess.move({
+              from: data.from,
+              to: data.to,
+              promotion: data.promotion,
+            });
+            if (res) {
+              appliedSan = res.san;
+              capture = Boolean(res.captured || res.flags.includes('e'));
+              castle = res.flags.includes('k') || res.flags.includes('q');
+            }
+          } catch {
+            if (data.fen) chess.load(data.fen);
+          }
+
+          setFen(chess.fen());
+          setMoveSans((prev) => [...prev, appliedSan]);
+          setLastMove({ from: data.from, to: data.to, san: appliedSan, capture, castle });
+          setSelectedSquare(null);
+          setPendingPromotion(null);
+          if (typeof data.whiteTime === 'number') setWhiteTime(data.whiteTime);
+          if (typeof data.blackTime === 'number') setBlackTime(data.blackTime);
+
+          const ended = evaluateGameOver(chess);
+          if (ended) {
+            setGameOver(ended);
+            setShowGameOverModal(true);
+          }
+
+          playMoveAudio({
+            capture,
+            castle,
+            inCheck: chess.inCheck(),
+            gameOver: Boolean(ended),
+          });
+        })
+        .on('broadcast', { event: 'resign' }, ({ payload }) => {
+          const resigner = (payload as { color?: PieceColor })?.color;
+          const winner: PieceColor = resigner === 'w' ? 'b' : 'w';
+          setGameOver({
+            reason: 'resignation',
+            winner,
+            detail: `${resigner === 'w' ? 'White' : 'Black'} resigned.`,
+          });
+          setShowGameOverModal(true);
+          soundEngine.playGameOver();
+        })
+        .on('broadcast', { event: 'timeout' }, ({ payload }) => {
+          const flagged = (payload as { color?: PieceColor })?.color;
+          const winner: PieceColor = flagged === 'w' ? 'b' : 'w';
+          setGameOver({
+            reason: 'timeout',
+            winner,
+            detail: `${flagged === 'w' ? 'White' : 'Black'} ran out of time.`,
+          });
+          setShowGameOverModal(true);
+          soundEngine.playGameOver();
+        })
+        .on('broadcast', { event: 'time_control' }, ({ payload }) => {
+          const tc = (payload as { timeControl?: TimeControl })?.timeControl;
+          if (typeof tc === 'number') {
+            setTimeControl(tc);
+            setWhiteTime(tc);
+            setBlackTime(tc);
+          }
+        })
+        .on('broadcast', { event: 'rematch_request' }, () => {
+          setOpponentRequestedRematch(true);
+        })
+        .on('broadcast', { event: 'rematch_accept' }, () => {
+          resetBoardLocal();
+        });
+
+      channel.subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          await channel.track({ role, joinedAt: Date.now() });
+          if (role === 'host') {
+            channel.send({
+              type: 'broadcast',
+              event: 'time_control',
+              payload: { timeControl: timeControlRef.current },
+            });
+          }
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setConnectionStatus('error');
+        }
+      });
+
+      channelRef.current = channel;
+    },
+    [evaluateGameOver, playMoveAudio, resetBoardLocal, teardownChannel]
+  );
+
+  useEffect(() => {
+    const urlCode = getRoomCodeFromUrl();
+    if (urlCode) {
+      connectToRoom(urlCode, 'guest');
+      setOnlineModalOpen(true);
+    }
+    return () => {
+      teardownChannel();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (timeControl === 0 || gameOver || moveSans.length === 0) return;
+    if (gameMode === 'online' && connectionStatus !== 'connected') return;
+
+    const timer = window.setInterval(() => {
+      if (turn === 'w') {
+        setWhiteTime((prev) => {
+          if (prev <= 1) {
+            setGameOver({ reason: 'timeout', winner: 'b', detail: 'White ran out of time.' });
+            setShowGameOverModal(true);
+            soundEngine.playGameOver();
+            channelRef.current?.send({
+              type: 'broadcast',
+              event: 'timeout',
+              payload: { color: 'w' },
+            });
+            return 0;
+          }
+          return prev - 1;
+        });
+      } else {
+        setBlackTime((prev) => {
+          if (prev <= 1) {
+            setGameOver({ reason: 'timeout', winner: 'w', detail: 'Black ran out of time.' });
+            setShowGameOverModal(true);
+            soundEngine.playGameOver();
+            channelRef.current?.send({
+              type: 'broadcast',
+              event: 'timeout',
+              payload: { color: 'b' },
+            });
+            return 0;
+          }
+          return prev - 1;
+        });
+      }
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [timeControl, turn, gameOver, moveSans.length, gameMode, connectionStatus]);
+
+  const executeMove = useCallback(
+    (from: string, to: string, promotion?: PromotionPiece) => {
+      const chess = chessRef.current;
+      let result;
+      try {
+        result = chess.move({ from, to, promotion });
+      } catch {
+        return false;
+      }
+      if (!result) return false;
+
+      const capture = Boolean(result.captured || result.flags.includes('e'));
+      const castle = result.flags.includes('k') || result.flags.includes('q');
+      const nextFen = chess.fen();
+
+      setFen(nextFen);
+      setMoveSans((prev) => [...prev, result.san]);
+      setLastMove({ from, to, san: result.san, capture, castle });
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+
+      const ended = evaluateGameOver(chess);
+      if (ended) {
+        setGameOver(ended);
+        setShowGameOverModal(true);
+      }
+
+      playMoveAudio({
+        capture,
+        castle,
+        inCheck: chess.inCheck(),
+        gameOver: Boolean(ended),
+      });
+
+      if (gameModeRef.current === 'online' && channelRef.current) {
+        const payload: OnlineMovePayload = {
+          fen: nextFen,
+          from,
+          to,
+          san: result.san,
+          promotion,
+          whiteTime: timeRef.current.whiteTime,
+          blackTime: timeRef.current.blackTime,
+          timestamp: Date.now(),
+          capture,
+          castle,
+        };
+        channelRef.current.send({ type: 'broadcast', event: 'move', payload });
+      }
+
+      return true;
+    },
+    [evaluateGameOver, playMoveAudio]
+  );
+
+  const canInteractColor = useCallback(
+    (color: PieceColor) => {
+      if (gameOver) return false;
+      if (turn !== color) return false;
+      if (gameMode === 'online' && connectionStatus !== 'unconfigured') {
+        return color === playerColor;
+      }
+      return true;
+    },
+    [gameOver, turn, gameMode, connectionStatus, playerColor]
+  );
+
+  const handleSquareClick = useCallback(
+    (square: string) => {
+      if (gameOverRef.current || pendingPromotion) return;
+
+      const chess = chessRef.current;
+      const clickedPiece = chess.get(square as never);
+
+      const isOnlineLocked =
+        gameMode === 'online' &&
+        connectionStatus !== 'unconfigured' &&
+        turn !== playerColorRef.current;
+
+      if (selectedSquare) {
+        if (selectedSquare === square) {
+          setSelectedSquare(null);
+          return;
+        }
+        const matchingMove = legalMoveObjects.find((m) => m.to === square);
+        if (matchingMove && !isOnlineLocked) {
+          if (matchingMove.flags.includes('p') || matchingMove.promotion) {
+            setPendingPromotion({ from: selectedSquare, to: square, color: turn });
+            return;
+          }
+          executeMove(selectedSquare, square);
+          return;
+        }
+      }
+
+      if (clickedPiece && clickedPiece.color === turn && !isOnlineLocked) {
+        setSelectedSquare(square);
+        soundEngine.playSelect();
+      } else {
+        setSelectedSquare(null);
+      }
+    },
+    [selectedSquare, legalMoveObjects, turn, gameMode, connectionStatus, pendingPromotion, executeMove]
+  );
+
+  const handleCreateRoom = useCallback(async () => {
+    const code = generateRoomCode();
+    connectToRoom(code, 'host');
+    const url = `${window.location.origin}${window.location.pathname}?room=${code}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedBanner(true);
+      setTimeout(() => setCopiedBanner(false), 2600);
+    } catch {
+      // ignore
+    }
+  }, [connectToRoom]);
+
+  const handleJoinRoom = useCallback((code: string) => connectToRoom(code, 'guest'), [connectToRoom]);
+
+  const handleLeaveRoom = useCallback(() => {
+    teardownChannel();
+    setGameMode('local');
+    setRoomCode(null);
+    setConnectionStatus('idle');
+    setPlayerColor('w');
+    setBoardOrientation('w');
+    setRoomCodeInUrl(null);
+    resetBoardLocal();
+    setOnlineModalOpen(false);
+  }, [resetBoardLocal, teardownChannel]);
+
+  const handleChangeTimeControl = useCallback(
+    (tc: TimeControl) => {
+      if (moveSans.length > 0 && !gameOver) return;
+      setTimeControl(tc);
+      setWhiteTime(tc);
+      setBlackTime(tc);
+      if (gameMode === 'online' && channelRef.current) {
+        channelRef.current.send({
+          type: 'broadcast',
+          event: 'time_control',
+          payload: { timeControl: tc },
+        });
+      }
+    },
+    [moveSans.length, gameOver, gameMode]
+  );
+
+  const handleResign = useCallback(() => {
+    if (gameOver) return;
+    const resigner: PieceColor = gameMode === 'online' ? playerColor : turn;
+    const winner: PieceColor = resigner === 'w' ? 'b' : 'w';
+    setGameOver({
+      reason: 'resignation',
+      winner,
+      detail: `${resigner === 'w' ? 'White' : 'Black'} resigned.`,
+    });
+    setShowGameOverModal(true);
+    soundEngine.playGameOver();
+
+    if (gameMode === 'online' && channelRef.current) {
+      channelRef.current.send({
+        type: 'broadcast',
+        event: 'resign',
+        payload: { color: resigner },
+      });
+    }
+  }, [gameOver, gameMode, playerColor, turn]);
+
+  const handleRematch = useCallback(() => {
+    if (gameMode === 'online' && channelRef.current && connectionStatus === 'connected') {
+      if (opponentRequestedRematch) {
+        channelRef.current.send({ type: 'broadcast', event: 'rematch_accept', payload: {} });
+        resetBoardLocal();
+      } else {
+        setRematchPending(true);
+        channelRef.current.send({ type: 'broadcast', event: 'rematch_request', payload: {} });
+      }
+    } else {
+      resetBoardLocal();
+    }
+  }, [gameMode, connectionStatus, opponentRequestedRematch, resetBoardLocal]);
+
+  const toggleMute = () => {
+    const next = !muted;
+    setMuted(next);
+    soundEngine.setMuted(next);
+  };
+
+  const statusLine = useMemo(() => {
+    if (gameOver) {
+      return gameOver.winner ? `${gameOver.winner === 'w' ? 'White' : 'Black'} wins` : 'Draw';
+    }
+    if (inCheck) return `${turn === 'w' ? 'White' : 'Black'} in check`;
+    if (gameMode === 'online' && connectionStatus === 'waiting') {
+      return `Room ${roomCode} · Awaiting opponent`;
+    }
+    if (gameMode === 'online' && roomCode) {
+      return `Room ${roomCode} · ${turn === 'w' ? 'White' : 'Black'} to move`;
+    }
+    return `${turn === 'w' ? 'White' : 'Black'} to move`;
+  }, [gameOver, inCheck, turn, gameMode, connectionStatus, roomCode]);
+
+  return (
+    <div className="relative w-full h-full overflow-hidden bg-espresso text-bone">
+      {/* Heirloom 3D Chess Studio Scene */}
+      <ChessScene
+        ref={sceneRef}
+        pieces={pieces}
+        captured={captured}
+        selectedSquare={selectedSquare}
+        legalMoves={legalMoves}
+        captureSquares={captureSquares}
+        lastMove={lastMove}
+        checkKingSquare={checkKingSquare}
+        playerOrientation={boardOrientation}
+        canInteractColor={canInteractColor}
+        onSquareClick={handleSquareClick}
+      />
+
+      {/* Quiet Editorial Top Bar */}
+      <header className="fixed top-4 left-5 right-5 z-20 flex items-start justify-between gap-4 pointer-events-none">
+        {/* Bespoke Typographic Wordmark */}
+        <div className="pointer-events-auto flex flex-col">
+          <div className="flex items-baseline gap-3">
+            <h1 className="font-serif text-2xl sm:text-[26px] font-medium tracking-[0.22em] text-bone leading-none">
+              STAUNTON
+            </h1>
+            <span className="hidden sm:inline text-[9px] uppercase tracking-[0.26em] text-brass/90">
+              No. 01
+            </span>
+          </div>
+          <div className="w-16 h-px bg-brass/45 my-1.5" />
+          <p
+            className={`text-[11px] uppercase tracking-[0.2em] ${
+              inCheck ? 'text-[#df8e91]' : 'text-stone'
+            }`}
+          >
+            {statusLine}
+          </p>
+        </div>
+
+        {/* Minimalist Hairline Utility Strip */}
+        <div className="pointer-events-auto salon-surface rounded-sm flex items-center divide-x divide-brass/15">
+          <button
+            onClick={() => setOnlineModalOpen(true)}
+            className={`px-3.5 py-2 text-[10px] uppercase tracking-[0.2em] transition-colors ${
+              gameMode === 'online' && connectionStatus === 'connected'
+                ? 'text-brass-soft'
+                : 'text-bone/90 hover:text-brass-soft'
+            }`}
+          >
+            {gameMode === 'online' && roomCode
+              ? connectionStatus === 'connected'
+                ? `Connected · ${roomCode}`
+                : roomCode
+              : 'Play Online'}
+          </button>
+
+          <button
+            onClick={() => setBoardOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+            className="p-2 text-stone hover:text-bone transition-colors"
+            title="Flip Board View"
+            aria-label="Flip Board View"
+          >
+            <FlipVertical2 className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={() => sceneRef.current?.resetView()}
+            className="p-2 text-stone hover:text-bone transition-colors"
+            title="Reset Camera View"
+            aria-label="Reset Camera View"
+          >
+            <Camera className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={toggleMute}
+            className="p-2 text-stone hover:text-bone transition-colors"
+            title={muted ? 'Unmute Audio' : 'Mute Audio'}
+            aria-label={muted ? 'Unmute Audio' : 'Mute Audio'}
+          >
+            {muted ? <VolumeX className="w-3.5 h-3.5 text-[#d98d90]" /> : <Volume2 className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+      </header>
+
+      {/* Single Sleek Tournament Clock Instrument */}
+      <footer className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
+        <div className="pointer-events-auto salon-surface rounded-sm flex items-stretch divide-x divide-brass/18 overflow-hidden">
+          {/* White Clock */}
+          <div className="relative px-5 py-2 flex items-center gap-3.5">
+            {turn === 'w' && !gameOver && (
+              <div className="absolute top-0 left-0 right-0 h-[2px] bg-brass" />
+            )}
+            <span className="w-2.5 h-2.5 rounded-full bg-[#e9dfc9] border border-brass/40" />
+            <div className="flex items-baseline gap-2.5">
+              <span className="text-[9px] uppercase tracking-[0.2em] text-stone">
+                White{gameMode === 'online' && playerColor === 'w' ? ' · You' : ''}
+              </span>
+              <span
+                className={`font-serif text-xl font-medium leading-none tabular-nums ${
+                  timeControl > 0 && whiteTime < 30 && turn === 'w' ? 'text-[#df8e91]' : 'text-bone'
+                }`}
+              >
+                {timeControl === 0 ? '∞' : formatClock(whiteTime)}
+              </span>
+            </div>
+          </div>
+
+          {/* Black Clock */}
+          <div className="relative px-5 py-2 flex items-center gap-3.5">
+            {turn === 'b' && !gameOver && (
+              <div className="absolute top-0 left-0 right-0 h-[2px] bg-brass" />
+            )}
+            <div className="flex items-baseline gap-2.5">
+              <span
+                className={`font-serif text-xl font-medium leading-none tabular-nums ${
+                  timeControl > 0 && blackTime < 30 && turn === 'b' ? 'text-[#df8e91]' : 'text-bone'
+                }`}
+              >
+                {timeControl === 0 ? '∞' : formatClock(blackTime)}
+              </span>
+              <span className="text-[9px] uppercase tracking-[0.2em] text-stone">
+                Black{gameMode === 'online' && playerColor === 'b' ? ' · You' : ''}
+              </span>
+            </div>
+            <span className="w-2.5 h-2.5 rounded-full bg-[#241812] border border-brass/55" />
+          </div>
+        </div>
+      </footer>
+
+      {/* Subtle Toast on Link Copy */}
+      {copiedBanner && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-40 salon-modal rounded-sm px-4 py-2 flex items-center gap-2 text-[11px] uppercase tracking-[0.16em] text-brass-soft">
+          <Check className="w-3.5 h-3.5" />
+          <span>Invite link copied</span>
+        </div>
+      )}
+
+      {/* Collapsible Tournament Scorebook */}
+      <SidePanel
+        open={panelOpen}
+        onToggle={() => setPanelOpen((o) => !o)}
+        moveSans={moveSans}
+        captured={captured}
+        timeControl={timeControl}
+        canChangeTimeControl={moveSans.length === 0 || Boolean(gameOver)}
+        onChangeTimeControl={handleChangeTimeControl}
+        gameActive={!gameOver && moveSans.length > 0}
+        onResign={handleResign}
+        onResetGame={handleRematch}
+      />
+
+      {pendingPromotion && (
+        <PromotionModal
+          color={pendingPromotion.color}
+          onSelect={(piece: PromotionPiece) => executeMove(pendingPromotion.from, pendingPromotion.to, piece)}
+          onCancel={() => setPendingPromotion(null)}
+        />
+      )}
+
+      <OnlineModal
+        isOpen={onlineModalOpen}
+        roomCode={roomCode}
+        connectionStatus={connectionStatus}
+        playerColor={playerColor}
+        timeControl={timeControl}
+        onChangeTimeControl={handleChangeTimeControl}
+        onCreateRoom={handleCreateRoom}
+        onJoinRoom={handleJoinRoom}
+        onLeaveRoom={handleLeaveRoom}
+        onClose={() => setOnlineModalOpen(false)}
+      />
+
+      {showGameOverModal && gameOver && (
+        <GameOverModal
+          gameOver={gameOver}
+          gameMode={gameMode}
+          rematchPending={rematchPending}
+          opponentRequestedRematch={opponentRequestedRematch}
+          onRematch={handleRematch}
+          onClose={() => setShowGameOverModal(false)}
+        />
+      )}
+    </div>
+  );
+}
