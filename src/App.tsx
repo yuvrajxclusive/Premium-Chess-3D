@@ -7,12 +7,14 @@ import {
   Volume2,
   VolumeX,
   Check,
+  Copy,
 } from 'lucide-react';
 import { ChessScene, type ChessSceneHandle } from './components/ChessScene';
 import { PromotionModal } from './components/PromotionModal';
 import { GameOverModal } from './components/GameOverModal';
 import { OnlineModal } from './components/OnlineModal';
 import { SidePanel } from './components/SidePanel';
+import { LiveChatPanel } from './components/LiveChatPanel';
 import {
   computeCapturedPieces,
   extractPieces,
@@ -28,6 +30,8 @@ import {
   setRoomCodeInUrl,
 } from './lib/supabase';
 import type {
+  CameraViewMode,
+  ChatMessage,
   ConnectionStatus,
   GameMode,
   GameOverState,
@@ -39,6 +43,12 @@ import type {
   PromotionPiece,
   TimeControl,
 } from './types/chess';
+
+const VIEW_MODES: Array<{ id: CameraViewMode; label: string }> = [
+  { id: 'default', label: 'Default' },
+  { id: 'top', label: 'Top' },
+  { id: 'free', label: 'Free' },
+];
 
 export default function App() {
   const chessRef = useRef<Chess>(new Chess());
@@ -57,11 +67,21 @@ export default function App() {
   const [whiteTime, setWhiteTime] = useState<number>(600);
   const [blackTime, setBlackTime] = useState<number>(600);
 
+  // Camera & Audio
+  const [viewMode, setViewMode] = useState<CameraViewMode>('default');
   const [muted, setMuted] = useState(false);
-  const [panelOpen, setPanelOpen] = useState<boolean>(false);
+  const [panelOpen, setPanelOpen] = useState(false);
   const [onlineModalOpen, setOnlineModalOpen] = useState(false);
-  const [copiedBanner, setCopiedBanner] = useState(false);
+  const [toastText, setToastText] = useState<string | null>(null);
 
+  // Live Chat state
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const chatOpenRef = useRef(chatOpen);
+  chatOpenRef.current = chatOpen;
+
+  // Multiplayer state
   const [gameMode, setGameMode] = useState<GameMode>('local');
   const [roomCode, setRoomCode] = useState<string | null>(null);
   const [playerColor, setPlayerColor] = useState<PieceColor>('w');
@@ -93,6 +113,26 @@ export default function App() {
     return s;
   }, [legalMoveObjects]);
 
+  const showToast = useCallback((msg: string, ms = 2400) => {
+    setToastText(msg);
+    window.setTimeout(() => {
+      setToastText((prev) => (prev === msg ? null : prev));
+    }, ms);
+  }, []);
+
+  const pushSystemChat = useCallback((text: string) => {
+    setChatMessages((prev) => [
+      ...prev,
+      {
+        id: `sys-${Date.now()}-${Math.random()}`,
+        sender: 'system',
+        senderName: 'System',
+        text,
+        timestamp: Date.now(),
+      },
+    ]);
+  }, []);
+
   const timeRef = useRef({ whiteTime, blackTime });
   timeRef.current = { whiteTime, blackTime };
   const playerColorRef = useRef(playerColor);
@@ -114,32 +154,16 @@ export default function App() {
       };
     }
     if (chess.isStalemate()) {
-      return {
-        reason: 'stalemate',
-        winner: null,
-        detail: 'No legal moves remain. Drawn by stalemate.',
-      };
+      return { reason: 'stalemate', winner: null, detail: 'No legal moves remain. Drawn by stalemate.' };
     }
     if (chess.isThreefoldRepetition()) {
-      return {
-        reason: 'draw',
-        winner: null,
-        detail: 'Drawn by threefold repetition.',
-      };
+      return { reason: 'draw', winner: null, detail: 'Drawn by threefold repetition.' };
     }
     if (chess.isInsufficientMaterial()) {
-      return {
-        reason: 'draw',
-        winner: null,
-        detail: 'Drawn by insufficient material.',
-      };
+      return { reason: 'draw', winner: null, detail: 'Drawn by insufficient material.' };
     }
     if (chess.isDraw()) {
-      return {
-        reason: 'draw',
-        winner: null,
-        detail: 'Drawn by the fifty-move rule.',
-      };
+      return { reason: 'draw', winner: null, detail: 'Drawn by the fifty-move rule.' };
     }
     return null;
   }, []);
@@ -168,9 +192,9 @@ export default function App() {
       else soundEngine.playMove();
 
       if (opts.gameOver) {
-        setTimeout(() => soundEngine.playGameOver(), 180);
+        setTimeout(() => soundEngine.playGameOver(), 160);
       } else if (opts.inCheck) {
-        setTimeout(() => soundEngine.playCheck(), 110);
+        setTimeout(() => soundEngine.playCheck(), 90);
       }
     },
     []
@@ -179,15 +203,13 @@ export default function App() {
   const teardownChannel = useCallback(() => {
     if (channelRef.current) {
       const client = getSupabaseClient();
-      if (client) {
-        client.removeChannel(channelRef.current);
-      } else {
-        channelRef.current.unsubscribe();
-      }
+      if (client) client.removeChannel(channelRef.current);
+      else channelRef.current.unsubscribe();
       channelRef.current = null;
     }
   }, []);
 
+  // Connect to Supabase Realtime room with instant broadcast & zero-lag presence
   const connectToRoom = useCallback(
     (code: string, role: 'host' | 'guest') => {
       teardownChannel();
@@ -198,9 +220,12 @@ export default function App() {
       setBoardOrientation(myColor);
       setRoomCodeInUrl(code);
       resetBoardLocal();
+      setChatMessages([]);
+      setUnreadCount(0);
 
       if (!isSupabaseConfigured) {
         setConnectionStatus('unconfigured');
+        pushSystemChat(`Room ${code} created (offline preview).`);
         return;
       }
 
@@ -211,10 +236,9 @@ export default function App() {
       }
 
       setConnectionStatus('connecting');
-
       const channel = supabase.channel(`chess-room-${code}`, {
         config: {
-          broadcast: { self: false },
+          broadcast: { self: false, ack: false }, // ack: false for minimum latency
           presence: { key: role },
         },
       });
@@ -224,11 +248,22 @@ export default function App() {
           const state = channel.presenceState<PresencePayload>();
           const hasHost = Boolean(state.host?.length);
           const hasGuest = Boolean(state.guest?.length);
-          setConnectionStatus(hasHost && hasGuest ? 'connected' : 'waiting');
+          if (hasHost && hasGuest) {
+            setConnectionStatus((prev) => {
+              if (prev !== 'connected') {
+                showToast('Opponent connected — Game on!');
+                pushSystemChat('Opponent connected.');
+              }
+              return 'connected';
+            });
+          } else {
+            setConnectionStatus('waiting');
+          }
         })
         .on('presence', { event: 'leave' }, ({ key }) => {
           if ((role === 'host' && key === 'guest') || (role === 'guest' && key === 'host')) {
             setConnectionStatus('opponent_left');
+            pushSystemChat('Opponent disconnected.');
           }
         })
         .on('broadcast', { event: 'move' }, ({ payload }) => {
@@ -241,11 +276,7 @@ export default function App() {
           let castle = data.castle;
 
           try {
-            const res = chess.move({
-              from: data.from,
-              to: data.to,
-              promotion: data.promotion,
-            });
+            const res = chess.move({ from: data.from, to: data.to, promotion: data.promotion });
             if (res) {
               appliedSan = res.san;
               capture = Boolean(res.captured || res.flags.includes('e'));
@@ -268,13 +299,16 @@ export default function App() {
             setGameOver(ended);
             setShowGameOverModal(true);
           }
-
-          playMoveAudio({
-            capture,
-            castle,
-            inCheck: chess.inCheck(),
-            gameOver: Boolean(ended),
-          });
+          playMoveAudio({ capture, castle, inCheck: chess.inCheck(), gameOver: Boolean(ended) });
+        })
+        .on('broadcast', { event: 'chat' }, ({ payload }) => {
+          const msg = payload as ChatMessage;
+          if (!msg || !msg.text) return;
+          setChatMessages((prev) => [...prev, msg]);
+          soundEngine.playChatPing();
+          if (!chatOpenRef.current) {
+            setUnreadCount((c) => c + 1);
+          }
         })
         .on('broadcast', { event: 'resign' }, ({ payload }) => {
           const resigner = (payload as { color?: PieceColor })?.color;
@@ -308,9 +342,11 @@ export default function App() {
         })
         .on('broadcast', { event: 'rematch_request' }, () => {
           setOpponentRequestedRematch(true);
+          pushSystemChat('Opponent requested a rematch.');
         })
         .on('broadcast', { event: 'rematch_accept' }, () => {
           resetBoardLocal();
+          pushSystemChat('Rematch started.');
         });
 
       channel.subscribe(async (status) => {
@@ -330,21 +366,21 @@ export default function App() {
 
       channelRef.current = channel;
     },
-    [evaluateGameOver, playMoveAudio, resetBoardLocal, teardownChannel]
+    [evaluateGameOver, playMoveAudio, pushSystemChat, resetBoardLocal, showToast, teardownChannel]
   );
 
+  // Instant non-blocking auto-join when friend opens ?room=CODE
   useEffect(() => {
     const urlCode = getRoomCodeFromUrl();
     if (urlCode) {
       connectToRoom(urlCode, 'guest');
-      setOnlineModalOpen(true);
+      showToast(`Joining Room ${urlCode} as Black...`, 3000);
     }
-    return () => {
-      teardownChannel();
-    };
+    return () => teardownChannel();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Chess clock ticking
   useEffect(() => {
     if (timeControl === 0 || gameOver || moveSans.length === 0) return;
     if (gameMode === 'online' && connectionStatus !== 'connected') return;
@@ -356,11 +392,7 @@ export default function App() {
             setGameOver({ reason: 'timeout', winner: 'b', detail: 'White ran out of time.' });
             setShowGameOverModal(true);
             soundEngine.playGameOver();
-            channelRef.current?.send({
-              type: 'broadcast',
-              event: 'timeout',
-              payload: { color: 'w' },
-            });
+            channelRef.current?.send({ type: 'broadcast', event: 'timeout', payload: { color: 'w' } });
             return 0;
           }
           return prev - 1;
@@ -371,11 +403,7 @@ export default function App() {
             setGameOver({ reason: 'timeout', winner: 'w', detail: 'Black ran out of time.' });
             setShowGameOverModal(true);
             soundEngine.playGameOver();
-            channelRef.current?.send({
-              type: 'broadcast',
-              event: 'timeout',
-              payload: { color: 'b' },
-            });
+            channelRef.current?.send({ type: 'broadcast', event: 'timeout', payload: { color: 'b' } });
             return 0;
           }
           return prev - 1;
@@ -386,6 +414,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [timeControl, turn, gameOver, moveSans.length, gameMode, connectionStatus]);
 
+  // Optimistic instant move execution (zero perceived lag)
   const executeMove = useCallback(
     (from: string, to: string, promotion?: PromotionPiece) => {
       const chess = chessRef.current;
@@ -401,6 +430,7 @@ export default function App() {
       const castle = result.flags.includes('k') || result.flags.includes('q');
       const nextFen = chess.fen();
 
+      // Update local state immediately
       setFen(nextFen);
       setMoveSans((prev) => [...prev, result.san]);
       setLastMove({ from, to, san: result.san, capture, castle });
@@ -413,13 +443,9 @@ export default function App() {
         setShowGameOverModal(true);
       }
 
-      playMoveAudio({
-        capture,
-        castle,
-        inCheck: chess.inCheck(),
-        gameOver: Boolean(ended),
-      });
+      playMoveAudio({ capture, castle, inCheck: chess.inCheck(), gameOver: Boolean(ended) });
 
+      // Fire-and-forget realtime broadcast
       if (gameModeRef.current === 'online' && channelRef.current) {
         const payload: OnlineMovePayload = {
           fen: nextFen,
@@ -491,22 +517,76 @@ export default function App() {
     [selectedSquare, legalMoveObjects, turn, gameMode, connectionStatus, pendingPromotion, executeMove]
   );
 
+  const handleSendChat = useCallback(
+    (text: string) => {
+      const senderColor: PieceColor = gameModeRef.current === 'online' ? playerColorRef.current : turn;
+      const msg: ChatMessage = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        sender: senderColor,
+        senderName:
+          gameModeRef.current === 'online'
+            ? senderColor === 'w'
+              ? 'White (You)'
+              : 'Black (You)'
+            : senderColor === 'w'
+              ? 'White'
+              : 'Black',
+        text,
+        timestamp: Date.now(),
+      };
+      setChatMessages((prev) => [...prev, msg]);
+      if (gameModeRef.current === 'online' && channelRef.current) {
+        const outgoing: ChatMessage = {
+          ...msg,
+          senderName: senderColor === 'w' ? 'White' : 'Black',
+        };
+        channelRef.current.send({ type: 'broadcast', event: 'chat', payload: outgoing });
+      }
+    },
+    [turn]
+  );
+
+  const handleToggleChat = useCallback(() => {
+    setChatOpen((prev) => {
+      const next = !prev;
+      if (next) setUnreadCount(0);
+      return next;
+    });
+  }, []);
+
   const handleCreateRoom = useCallback(async () => {
     const code = generateRoomCode();
     connectToRoom(code, 'host');
     const url = `${window.location.origin}${window.location.pathname}?room=${code}`;
     try {
       await navigator.clipboard.writeText(url);
-      setCopiedBanner(true);
-      setTimeout(() => setCopiedBanner(false), 2600);
+      showToast('Room created — Invite link copied!', 3000);
     } catch {
-      // ignore
+      showToast(`Room ${code} created!`, 2600);
     }
-  }, [connectToRoom]);
+  }, [connectToRoom, showToast]);
 
-  const handleJoinRoom = useCallback((code: string) => connectToRoom(code, 'guest'), [connectToRoom]);
+  const handleQuickCopyInvite = useCallback(async () => {
+    if (!roomCode) return;
+    const url = `${window.location.origin}${window.location.pathname}?room=${roomCode}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('Invite link copied!');
+    } catch {
+      showToast(`Room code: ${roomCode}`);
+    }
+  }, [roomCode, showToast]);
 
-  const handleLeaveRoom = useCallback(() => {
+  const handleJoinRoom = useCallback(
+    (code: string) => {
+      connectToRoom(code, 'guest');
+      setOnlineModalOpen(false);
+      showToast(`Joined Room ${code} as Black`);
+    },
+    [connectToRoom, showToast]
+  );
+
+  const handleSelectOfflineMode = useCallback(() => {
     teardownChannel();
     setGameMode('local');
     setRoomCode(null);
@@ -516,7 +596,8 @@ export default function App() {
     setRoomCodeInUrl(null);
     resetBoardLocal();
     setOnlineModalOpen(false);
-  }, [resetBoardLocal, teardownChannel]);
+    showToast('Offline Pass & Play mode active');
+  }, [resetBoardLocal, showToast, teardownChannel]);
 
   const handleChangeTimeControl = useCallback(
     (tc: TimeControl) => {
@@ -548,11 +629,7 @@ export default function App() {
     soundEngine.playGameOver();
 
     if (gameMode === 'online' && channelRef.current) {
-      channelRef.current.send({
-        type: 'broadcast',
-        event: 'resign',
-        payload: { color: resigner },
-      });
+      channelRef.current.send({ type: 'broadcast', event: 'resign', payload: { color: resigner } });
     }
   }, [gameOver, gameMode, playerColor, turn]);
 
@@ -582,12 +659,12 @@ export default function App() {
     }
     if (inCheck) return `${turn === 'w' ? 'White' : 'Black'} in check`;
     if (gameMode === 'online' && connectionStatus === 'waiting') {
-      return `Room ${roomCode} · Awaiting opponent`;
+      return `Room ${roomCode} · Waiting for friend`;
     }
     if (gameMode === 'online' && roomCode) {
       return `Room ${roomCode} · ${turn === 'w' ? 'White' : 'Black'} to move`;
     }
-    return `${turn === 'w' ? 'White' : 'Black'} to move`;
+    return `Offline · ${turn === 'w' ? 'White' : 'Black'} to move`;
   }, [gameOver, inCheck, turn, gameMode, connectionStatus, roomCode]);
 
   return (
@@ -603,13 +680,14 @@ export default function App() {
         lastMove={lastMove}
         checkKingSquare={checkKingSquare}
         playerOrientation={boardOrientation}
+        viewMode={viewMode}
         canInteractColor={canInteractColor}
         onSquareClick={handleSquareClick}
       />
 
       {/* Quiet Editorial Top Bar */}
-      <header className="fixed top-4 left-5 right-5 z-20 flex items-start justify-between gap-4 pointer-events-none">
-        {/* Bespoke Typographic Wordmark */}
+      <header className="fixed top-4 left-5 right-5 z-20 flex items-start justify-between gap-3 pointer-events-none">
+        {/* Typographic Wordmark */}
         <div className="pointer-events-auto flex flex-col">
           <div className="flex items-baseline gap-3">
             <h1 className="font-serif text-2xl sm:text-[26px] font-medium tracking-[0.22em] text-bone leading-none">
@@ -621,7 +699,7 @@ export default function App() {
           </div>
           <div className="w-16 h-px bg-brass/45 my-1.5" />
           <p
-            className={`text-[11px] uppercase tracking-[0.2em] ${
+            className={`text-[10px] uppercase tracking-[0.2em] ${
               inCheck ? 'text-[#df8e91]' : 'text-stone'
             }`}
           >
@@ -629,63 +707,97 @@ export default function App() {
           </p>
         </div>
 
-        {/* Minimalist Hairline Utility Strip */}
-        <div className="pointer-events-auto salon-surface rounded-sm flex items-center divide-x divide-brass/15">
-          <button
-            onClick={() => setOnlineModalOpen(true)}
-            className={`px-3.5 py-2 text-[10px] uppercase tracking-[0.2em] transition-colors ${
-              gameMode === 'online' && connectionStatus === 'connected'
-                ? 'text-brass-soft'
-                : 'text-bone/90 hover:text-brass-soft'
-            }`}
+        {/* Right Controls: 3 Camera Views + Utility Strip */}
+        <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2">
+          {/* 3-View Camera Switcher: Default | Top | Free */}
+          <div
+            className="salon-surface rounded-sm flex items-center divide-x divide-brass/15 overflow-hidden"
+            role="group"
+            aria-label="Camera View"
           >
-            {gameMode === 'online' && roomCode
-              ? connectionStatus === 'connected'
-                ? `Connected · ${roomCode}`
-                : roomCode
-              : 'Play Online'}
-          </button>
+            {VIEW_MODES.map(({ id, label }) => (
+              <button
+                key={id}
+                onClick={() => setViewMode(id)}
+                className={`px-2.5 py-2 text-[9px] uppercase tracking-[0.18em] transition-colors ${
+                  viewMode === id
+                    ? 'bg-[#c9a96e] text-[#14100c] font-semibold'
+                    : 'text-stone hover:text-bone'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
-          <button
-            onClick={() => setBoardOrientation((o) => (o === 'w' ? 'b' : 'w'))}
-            className="p-2 text-stone hover:text-bone transition-colors"
-            title="Flip Board View"
-            aria-label="Flip Board View"
-          >
-            <FlipVertical2 className="w-3.5 h-3.5" />
-          </button>
+          {/* Mode / Utility Strip */}
+          <div className="salon-surface rounded-sm flex items-center divide-x divide-brass/15">
+            {gameMode === 'online' && roomCode && (
+              <button
+                onClick={handleQuickCopyInvite}
+                className="p-2 text-brass-soft hover:text-bone transition-colors"
+                title="Copy Invite Link"
+                aria-label="Copy Invite Link"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+            )}
 
-          <button
-            onClick={() => sceneRef.current?.resetView()}
-            className="p-2 text-stone hover:text-bone transition-colors"
-            title="Reset Camera View"
-            aria-label="Reset Camera View"
-          >
-            <Camera className="w-3.5 h-3.5" />
-          </button>
+            <button
+              onClick={() => setOnlineModalOpen(true)}
+              className={`px-3 py-2 text-[9px] sm:text-[10px] uppercase tracking-[0.18em] transition-colors ${
+                gameMode === 'online' && connectionStatus === 'connected'
+                  ? 'text-brass-soft'
+                  : 'text-bone/90 hover:text-brass-soft'
+              }`}
+            >
+              {gameMode === 'online' && roomCode
+                ? connectionStatus === 'connected'
+                  ? roomCode
+                  : roomCode
+                : 'Play Online'}
+            </button>
 
-          <button
-            onClick={toggleMute}
-            className="p-2 text-stone hover:text-bone transition-colors"
-            title={muted ? 'Unmute Audio' : 'Mute Audio'}
-            aria-label={muted ? 'Unmute Audio' : 'Mute Audio'}
-          >
-            {muted ? <VolumeX className="w-3.5 h-3.5 text-[#d98d90]" /> : <Volume2 className="w-3.5 h-3.5" />}
-          </button>
+            <button
+              onClick={() => setBoardOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+              className="p-2 text-stone hover:text-bone transition-colors"
+              title="Flip Board View"
+              aria-label="Flip Board View"
+            >
+              <FlipVertical2 className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              onClick={() => sceneRef.current?.resetView()}
+              className="p-2 text-stone hover:text-bone transition-colors"
+              title="Reset Camera View"
+              aria-label="Reset Camera View"
+            >
+              <Camera className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              onClick={toggleMute}
+              className="p-2 text-stone hover:text-bone transition-colors"
+              title={muted ? 'Unmute Audio' : 'Mute Audio'}
+              aria-label={muted ? 'Unmute Audio' : 'Mute Audio'}
+            >
+              {muted ? <VolumeX className="w-3.5 h-3.5 text-[#d98d90]" /> : <Volume2 className="w-3.5 h-3.5" />}
+            </button>
+          </div>
         </div>
       </header>
 
       {/* Single Sleek Tournament Clock Instrument */}
       <footer className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
         <div className="pointer-events-auto salon-surface rounded-sm flex items-stretch divide-x divide-brass/18 overflow-hidden">
-          {/* White Clock */}
-          <div className="relative px-5 py-2 flex items-center gap-3.5">
+          <div className="relative px-4 sm:px-5 py-2 flex items-center gap-3">
             {turn === 'w' && !gameOver && (
               <div className="absolute top-0 left-0 right-0 h-[2px] bg-brass" />
             )}
             <span className="w-2.5 h-2.5 rounded-full bg-[#e9dfc9] border border-brass/40" />
-            <div className="flex items-baseline gap-2.5">
-              <span className="text-[9px] uppercase tracking-[0.2em] text-stone">
+            <div className="flex items-baseline gap-2">
+              <span className="text-[9px] uppercase tracking-[0.2em] text-stone hidden sm:inline">
                 White{gameMode === 'online' && playerColor === 'w' ? ' · You' : ''}
               </span>
               <span
@@ -698,12 +810,11 @@ export default function App() {
             </div>
           </div>
 
-          {/* Black Clock */}
-          <div className="relative px-5 py-2 flex items-center gap-3.5">
+          <div className="relative px-4 sm:px-5 py-2 flex items-center gap-3">
             {turn === 'b' && !gameOver && (
               <div className="absolute top-0 left-0 right-0 h-[2px] bg-brass" />
             )}
-            <div className="flex items-baseline gap-2.5">
+            <div className="flex items-baseline gap-2">
               <span
                 className={`font-serif text-xl font-medium leading-none tabular-nums ${
                   timeControl > 0 && blackTime < 30 && turn === 'b' ? 'text-[#df8e91]' : 'text-bone'
@@ -711,7 +822,7 @@ export default function App() {
               >
                 {timeControl === 0 ? '∞' : formatClock(blackTime)}
               </span>
-              <span className="text-[9px] uppercase tracking-[0.2em] text-stone">
+              <span className="text-[9px] uppercase tracking-[0.2em] text-stone hidden sm:inline">
                 Black{gameMode === 'online' && playerColor === 'b' ? ' · You' : ''}
               </span>
             </div>
@@ -720,11 +831,21 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Subtle Toast on Link Copy */}
-      {copiedBanner && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-40 salon-modal rounded-sm px-4 py-2 flex items-center gap-2 text-[11px] uppercase tracking-[0.16em] text-brass-soft">
+      {/* Live Chat Correspondence Drawer (Bottom-Left) */}
+      <LiveChatPanel
+        open={chatOpen}
+        onToggle={handleToggleChat}
+        messages={chatMessages}
+        unreadCount={unreadCount}
+        gameMode={gameMode}
+        onSendMessage={handleSendChat}
+      />
+
+      {/* Sleek Toast Notification */}
+      {toastText && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-40 salon-modal rounded-sm px-4 py-2 flex items-center gap-2 text-[10px] uppercase tracking-[0.18em] text-brass-soft">
           <Check className="w-3.5 h-3.5" />
-          <span>Invite link copied</span>
+          <span>{toastText}</span>
         </div>
       )}
 
@@ -752,14 +873,16 @@ export default function App() {
 
       <OnlineModal
         isOpen={onlineModalOpen}
+        gameMode={gameMode}
         roomCode={roomCode}
         connectionStatus={connectionStatus}
         playerColor={playerColor}
         timeControl={timeControl}
+        onSelectOfflineMode={handleSelectOfflineMode}
         onChangeTimeControl={handleChangeTimeControl}
         onCreateRoom={handleCreateRoom}
         onJoinRoom={handleJoinRoom}
-        onLeaveRoom={handleLeaveRoom}
+        onLeaveRoom={handleSelectOfflineMode}
         onClose={() => setOnlineModalOpen(false)}
       />
 

@@ -1,15 +1,17 @@
 import React, { useState } from 'react';
 import { Copy, Check, X, Link2, AlertCircle } from 'lucide-react';
 import { isSupabaseConfigured } from '../lib/supabase';
-import type { ConnectionStatus, TimeControl } from '../types/chess';
+import type { ConnectionStatus, GameMode, TimeControl } from '../types/chess';
 import { TIME_CONTROL_LABELS } from '../lib/chessHelpers';
 
 interface OnlineModalProps {
   isOpen: boolean;
+  gameMode: GameMode;
   roomCode: string | null;
   connectionStatus: ConnectionStatus;
   playerColor: 'w' | 'b';
   timeControl: TimeControl;
+  onSelectOfflineMode: () => void;
   onChangeTimeControl: (tc: TimeControl) => void;
   onCreateRoom: () => void;
   onJoinRoom: (code: string) => void;
@@ -19,10 +21,12 @@ interface OnlineModalProps {
 
 export const OnlineModal: React.FC<OnlineModalProps> = ({
   isOpen,
+  gameMode,
   roomCode,
   connectionStatus,
   playerColor,
   timeControl,
+  onSelectOfflineMode,
   onChangeTimeControl,
   onCreateRoom,
   onJoinRoom,
@@ -54,6 +58,7 @@ export const OnlineModal: React.FC<OnlineModalProps> = ({
     const cleaned = joinInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (cleaned.length >= 4) {
       onJoinRoom(cleaned);
+      setJoinInput('');
     }
   };
 
@@ -72,14 +77,37 @@ export const OnlineModal: React.FC<OnlineModalProps> = ({
 
         <div className="relative z-10">
           <p className="text-[10px] uppercase tracking-[0.28em] text-brass font-medium mb-1">
-            Private Match
+            Match Setup
           </p>
-          <h2 className="font-serif text-3xl font-medium text-bone tracking-wide mb-1.5">
-            Online Salon
+          <h2 className="font-serif text-3xl font-medium text-bone tracking-wide mb-4">
+            Play Mode
           </h2>
-          <p className="text-xs text-stone mb-6">
-            Direct peer-synced match over Supabase Realtime. Share the room link to play instantly.
-          </p>
+
+          {/* Offline vs Online Segmented Switch */}
+          <div className="grid grid-cols-2 border border-brass/25 rounded-sm overflow-hidden mb-5">
+            <button
+              onClick={onSelectOfflineMode}
+              className={`py-2 text-[10px] uppercase tracking-[0.2em] font-medium transition-colors ${
+                gameMode === 'local'
+                  ? 'bg-[#c9a96e] text-[#14100c]'
+                  : 'bg-black/30 text-stone hover:text-bone'
+              }`}
+            >
+              Offline (Pass &amp; Play)
+            </button>
+            <button
+              onClick={() => {
+                // Already viewing online tab
+              }}
+              className={`py-2 text-[10px] uppercase tracking-[0.2em] font-medium transition-colors border-l border-brass/25 ${
+                gameMode === 'online'
+                  ? 'bg-[#c9a96e] text-[#14100c]'
+                  : 'bg-black/30 text-stone hover:text-bone'
+              }`}
+            >
+              Online with Friend
+            </button>
+          </div>
 
           {!isSupabaseConfigured && (
             <div className="mb-5 p-3.5 rounded-sm bg-brass/10 border border-brass/30 flex gap-2.5">
@@ -105,15 +133,15 @@ export const OnlineModal: React.FC<OnlineModalProps> = ({
                 <div className="w-10 h-px bg-brass/30 mx-auto my-3" />
                 <p className="text-[11px] tracking-wide text-bone/90">
                   {connectionStatus === 'connected'
-                    ? 'Opponent Connected'
+                    ? 'Opponent Connected — Ready to Play'
                     : connectionStatus === 'waiting'
-                      ? 'Awaiting opponent arrival...'
+                      ? 'Waiting for friend to open link...'
                       : connectionStatus === 'connecting'
-                        ? 'Establishing connection...'
+                        ? 'Connecting instantly...'
                         : connectionStatus === 'opponent_left'
                           ? 'Opponent departed'
                           : connectionStatus === 'unconfigured'
-                            ? 'Local preview — link ready'
+                            ? 'Offline preview — link ready'
                             : 'Connection interrupted'}
                 </p>
               </div>
@@ -148,7 +176,7 @@ export const OnlineModal: React.FC<OnlineModalProps> = ({
               </div>
             </div>
           ) : (
-            <div className="space-y-5">
+            <div className="space-y-4">
               <div>
                 <p className="text-[10px] uppercase tracking-[0.2em] text-stone mb-2">
                   Time Control
@@ -174,13 +202,13 @@ export const OnlineModal: React.FC<OnlineModalProps> = ({
                 onClick={onCreateRoom}
                 className="salon-btn-primary w-full py-3 rounded-sm text-xs font-medium uppercase tracking-[0.18em]"
               >
-                Create Room &amp; Copy Link
+                Create Instant Room &amp; Copy Link
               </button>
 
               <div className="flex items-center gap-3">
                 <div className="flex-1 h-px bg-brass/15" />
                 <span className="text-[10px] uppercase tracking-[0.22em] text-stone/80">
-                  Or Join
+                  Or Join with Code
                 </span>
                 <div className="flex-1 h-px bg-brass/15" />
               </div>

@@ -4,6 +4,8 @@ export type PromotionPiece = 'q' | 'r' | 'b' | 'n';
 
 export type GameMode = 'local' | 'online';
 
+export type CameraViewMode = 'default' | 'top' | 'free';
+
 export type TimeControl = 300 | 600 | 900 | 0; // seconds (0 = Unlimited)
 
 export interface LastMove {
@@ -40,8 +42,16 @@ export interface MoveRecord {
 }
 
 export interface CapturedPieces {
-  whiteCaptured: PieceType[]; // Black pieces captured by White
-  blackCaptured: PieceType[]; // White pieces captured by Black
+  whiteCaptured: PieceType[];
+  blackCaptured: PieceType[];
+}
+
+export interface ChatMessage {
+  id: string;
+  sender: 'w' | 'b' | 'system';
+  senderName: string;
+  text: string;
+  timestamp: number;
 }
 
 export type ConnectionStatus =
